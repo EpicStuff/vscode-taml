@@ -89,7 +89,7 @@ jobs:
       - name: Build extension
         run: npm run build
       - name: Run tests on web
-        run: xvfb-run npm run smoke-test-web
+        run: xvfb-run npm run smoke-test-web -- --quality stable --commit 7d842fb85a0275a4a8e4d7e040d2625abbf7f084
 
   Smoke-Test-Desktop:
     runs-on: 'ubuntu-24.04'
