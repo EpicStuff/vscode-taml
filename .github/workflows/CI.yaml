@@ -61,7 +61,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           VERSION=$(node -p "require('./package.json').version")
-          npx vsce package -o vscode-yaml-${VERSION}-${GITHUB_RUN_ID}-${GITHUB_RUN_NUMBER}.vsix
+          npx --yes @vscode/vsce@3 package -o vscode-taml-${VERSION}.vsix
 
       #Upload vsix
       - name: Upload linux-built vsix
@@ -69,7 +69,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: vscode-yaml
-          path: vscode-yaml*.vsix
+          path: vscode-taml*.vsix
 
       # Archive test results
       - name: Archiving test artifacts
@@ -113,3 +113,38 @@ jobs:
         run: npm run build
       - name: Run tests on web
         run: xvfb-run npm run smoke-test
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [build, Smoke-Test-Web, Smoke-Test-Desktop]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux-built VSIX
+        uses: actions/download-artifact@v4
+        with:
+          name: vscode-yaml
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          shopt -s nullglob
+          assets=(vscode-taml-*.vsix)
+          if [ "${#assets[@]}" -ne 1 ]; then
+            echo 'Expected exactly one VSIX artifact' >&2
+            exit 1
+          fi
+          asset="${assets[0]}"
+          version="${asset#vscode-taml-}"
+          version="${version%.vsix}"
+          tag="v${version}-${GITHUB_SHA:0:12}"
+          sha256sum "$asset" > "$asset.sha256"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$asset" "$asset.sha256" --clobber
+          else
+            gh release create "$tag" "$asset" "$asset.sha256" --target "$GITHUB_SHA" --title "vscode-taml $tag" --generate-notes --latest
+          fi
