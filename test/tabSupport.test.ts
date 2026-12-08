@@ -47,8 +47,8 @@ describe('YAML with tab indentation', () => {
   it('leaves the file bytes on disk unchanged', () => {
     const currentBytes = fs.readFileSync(fixturePath);
     assert.ok(currentBytes.equals(originalBytes), 'on-disk fixture must remain byte-identical');
-    // Sanity: the tab character is still present at the expected offset.
-    assert.equal(currentBytes.indexOf(0x09), 7, 'tab byte must still be at offset 7');
+    // The first tab must follow the first newline, with either LF or CRLF line endings.
+    assert.equal(currentBytes.indexOf(0x09), currentBytes.indexOf(0x0a) + 1, 'tab byte must begin the second line');
   });
 
   it('offers schema-driven completions on a tab-indented document', async () => {
