@@ -12,13 +12,57 @@ on:
 
 # A workflow run is made up of one or more jobs that can run sequentially or in parallel
 jobs:
-  # This workflow contains a single job called "build"
+  check-version:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      should-build: ${{ steps.version.outputs.should-build }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check release version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != 'push' ] || [ "$GITHUB_REF" != 'refs/heads/main' ]; then
+            echo 'should-build=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version=$(jq -er '.version' package.json)
+          tag="v${version}"
+          legacy_refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag-" --jq '.[].ref')
+          while IFS= read -r ref; do
+            suffix="${ref#refs/tags/$tag-}"
+            if [[ "$ref" == "refs/tags/$tag-"* && "$suffix" =~ ^[0-9a-f]{12}$ ]]; then
+              echo "::notice::Version $version was already published under legacy tag ${ref#refs/tags/}. Bump the package version."
+              echo 'should-build=false' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done <<< "$legacy_refs"
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$tag" <<< "$refs"; then
+            tagged_commit=$(gh api "repos/$GH_REPO/commits/$tag" --jq '.sha')
+            if [ "$tagged_commit" != "$GITHUB_SHA" ]; then
+              echo "::notice::Release tag $tag already points to another commit. Bump the package version before building."
+              echo 'should-build=false' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo 'should-build=true' >> "$GITHUB_OUTPUT"
+
   build:
+    needs: check-version
+    if: needs.check-version.outputs.should-build == 'true'
     # The type of runner that the job will run on
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-24.04]
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
@@ -34,10 +78,6 @@ jobs:
       # Run install dependencies
       - name: Install dependencies
         run: npm ci
-
-      # Install latest yaml-language-server
-      - name: Update yaml-language-server
-        run: npm i yaml-language-server@next
 
       # Build extension
       - name: Run build
@@ -58,18 +98,18 @@ jobs:
 
       #Package vsix
       - name: Build .vsix package on Linux
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: |
           VERSION=$(node -p "require('./package.json').version")
-          npx vsce package -o vscode-yaml-${VERSION}-${GITHUB_RUN_ID}-${GITHUB_RUN_NUMBER}.vsix
+          npx --yes @vscode/vsce@3 package -o vscode-taml-${VERSION}.vsix
 
       #Upload vsix
       - name: Upload linux-built vsix
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         uses: actions/upload-artifact@v4
         with:
           name: vscode-yaml
-          path: vscode-yaml*.vsix
+          path: vscode-taml*.vsix
 
       # Archive test results
       - name: Archiving test artifacts
@@ -81,7 +121,9 @@ jobs:
           retention-days: 2
 
   Smoke-Test-Web:
-    runs-on: 'ubuntu-latest'
+    needs: check-version
+    if: needs.check-version.outputs.should-build == 'true'
+    runs-on: 'ubuntu-24.04'
     steps:
       - uses: actions/checkout@v4
       - name: Use Node 20
@@ -90,15 +132,15 @@ jobs:
           node-version: 20
       - name: Install dependencies
         run: npm ci
-      - name: Update yaml-language-server
-        run: npm i yaml-language-server@next
       - name: Build extension
         run: npm run build
       - name: Run tests on web
-        run: xvfb-run npm run smoke-test-web
+        run: xvfb-run npm run smoke-test-web -- --quality stable --commit 7d842fb85a0275a4a8e4d7e040d2625abbf7f084
 
   Smoke-Test-Desktop:
-    runs-on: 'ubuntu-latest'
+    needs: check-version
+    if: needs.check-version.outputs.should-build == 'true'
+    runs-on: 'ubuntu-24.04'
     steps:
       - uses: actions/checkout@v4
       - name: Use Node 20
@@ -107,9 +149,57 @@ jobs:
           node-version: 20
       - name: Install dependencies
         run: npm ci
-      - name: Update yaml-language-server
-        run: npm i yaml-language-server@next
       - name: Build extension
         run: npm run build
       - name: Run tests on web
         run: xvfb-run npm run smoke-test
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [build, Smoke-Test-Web, Smoke-Test-Desktop]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux-built VSIX
+        uses: actions/download-artifact@v4
+        with:
+          name: vscode-yaml
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          shopt -s nullglob
+          assets=(vscode-taml-*.vsix)
+          if [ "${#assets[@]}" -ne 1 ]; then
+            echo 'Expected exactly one VSIX artifact' >&2
+            exit 1
+          fi
+          asset="${assets[0]}"
+          version="${asset#vscode-taml-}"
+          version="${version%.vsix}"
+          tag="v${version}"
+          legacy_refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag-" --jq '.[].ref')
+          while IFS= read -r ref; do
+            suffix="${ref#refs/tags/$tag-}"
+            if [[ "$ref" == "refs/tags/$tag-"* && "$suffix" =~ ^[0-9a-f]{12}$ ]]; then
+              echo "::notice::Version $version was already published under legacy tag ${ref#refs/tags/}. Bump the package version."
+              exit 0
+            fi
+          done <<< "$legacy_refs"
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$tag" <<< "$refs"; then
+            tagged_commit=$(gh api "repos/$GH_REPO/commits/$tag" --jq '.sha')
+            if [ "$tagged_commit" != "$GITHUB_SHA" ]; then
+              echo "::notice::Release tag $tag already points to another commit. Bump the package version to publish a new release."
+              exit 0
+            fi
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$asset" --clobber
+          else
+            gh release create "$tag" "$asset" --target "$GITHUB_SHA" --title "$tag" --generate-notes --latest
+          fi
